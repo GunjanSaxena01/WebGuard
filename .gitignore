@@ -1,0 +1,36 @@
+# Environment & secrets
+.env
+*.env
+!*.env.example
+
+# Terraform
+terraform/.terraform/
+terraform/.terraform.lock.hcl
+terraform/terraform.tfstate
+terraform/terraform.tfstate.*
+terraform/terraform.tfvars
+terraform/*.save
+terraform/*.tfplan
+
+# Ansible generated files
+ansible/inventory/hosts.ini
+ansible/group_vars/webguard_servers.yml
+ansible/*.retry
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.venv/
+.pytest_cache/
+
+# Node / React
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db

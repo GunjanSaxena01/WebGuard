@@ -1,0 +1,21 @@
+<VirtualHost *:{{ webguard_web_port }}>
+    ServerName {{ webguard_server_ip }}
+    DocumentRoot {{ webguard_app_dir }}/frontend/dist
+
+    <Directory {{ webguard_app_dir }}/frontend/dist>
+        Options Indexes FollowSymLinks
+        AllowOverride All
+        Require all granted
+        FallbackResource /index.html
+    </Directory>
+
+    ProxyPreserveHost On
+    ProxyPass /api http://127.0.0.1:5000/api
+    ProxyPassReverse /api http://127.0.0.1:5000/api
+
+    ProxyPass /health http://127.0.0.1:5000/health
+    ProxyPassReverse /health http://127.0.0.1:5000/health
+
+    ErrorLog ${APACHE_LOG_DIR}/webguard_error.log
+    CustomLog ${APACHE_LOG_DIR}/webguard_access.log combined
+</VirtualHost>

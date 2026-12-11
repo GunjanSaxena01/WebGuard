@@ -1,0 +1,498 @@
+---
+- name: Provision and Configure WEBGUARD Monitoring Stack on Ubuntu
+  hosts: webguard_servers
+  become: true
+
+  vars:
+    webguard_server_ip: "127.0.0.1"
+    webguard_web_port: "8090"
+    webguard_app_dir: "/opt/webguard"
+    webguard_db_name: "webguard"
+    webguard_db_user: "webguard_user"
+    webguard_nagios_admin_user: "nagiosadmin"
+    nagios_core_version: "4.5.3"
+    nagios_plugins_version: "2.4.0"
+    webguard_db_password: "{{ lookup('env', 'DB_PASSWORD') }}"
+    webguard_nagios_admin_password: "{{ lookup('env', 'NAGIOS_ADMIN_PASSWORD') }}"
+    project_root: "{{ playbook_dir }}/.."
+
+  pre_tasks:
+    - name: Verify required environment variables are set
+      ansible.builtin.assert:
+        that:
+          - webguard_db_password | length > 0
+          - webguard_nagios_admin_password | length > 0
+        fail_msg: >-
+          Set DB_PASSWORD and NAGIOS_ADMIN_PASSWORD environment variables before running ansible-playbook.
+
+  tasks:
+    # --------------------------------------------------------------------------
+    # 1. System Packages & Dependencies
+    # --------------------------------------------------------------------------
+    - name: Update apt cache and install system packages
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - apache2
+          - apache2-utils
+          - mysql-server
+          - python3
+          - python3-pip
+          - python3-venv
+          - python3-pymysql
+          - python3-requests
+          - python3-psutil
+          - python3-dotenv
+          - php
+          - libapache2-mod-php
+          - autoconf
+          - gcc
+          - libc6
+          - make
+          - wget
+          - unzip
+          - libgd-dev
+          - openssl
+          - libssl-dev
+          - bc
+          - gawk
+          - dc
+          - build-essential
+          - iputils-ping
+          - curl
+          - ca-certificates
+        state: present
+
+    - name: Check installed Node.js major version
+      ansible.builtin.command: node -p "process.versions.node.split('.')[0]"
+      register: node_major_check
+      failed_when: false
+      changed_when: false
+
+    - name: Install Node.js 20.x repository and package if Node < 18
+      when: node_major_check.rc != 0 or (node_major_check.stdout | trim | int) < 18
+      block:
+        - name: Download NodeSource setup script for Node.js 20.x
+          ansible.builtin.get_url:
+            url: https://deb.nodesource.com/setup_20.x
+            dest: /tmp/nodesource_setup_20.sh
+            mode: "0755"
+
+        - name: Run NodeSource setup script
+          ansible.builtin.command: bash /tmp/nodesource_setup_20.sh
+          changed_when: true
+
+        - name: Install Node.js 20.x
+          ansible.builtin.apt:
+            name: nodejs
+            state: present
+            update_cache: true
+
+    # --------------------------------------------------------------------------
+    # 2. MySQL Database Setup
+    # --------------------------------------------------------------------------
+    - name: Ensure MySQL service is started and enabled
+      ansible.builtin.systemd:
+        name: mysql
+        state: started
+        enabled: true
+
+    - name: Create WEBGUARD database and user in MySQL
+      ansible.builtin.shell: |
+        mysql -e "CREATE DATABASE IF NOT EXISTS \`{{ webguard_db_name }}\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+        mysql -e "CREATE USER IF NOT EXISTS '{{ webguard_db_user }}'@'localhost' IDENTIFIED BY '{{ webguard_db_password }}';"
+        mysql -e "CREATE USER IF NOT EXISTS '{{ webguard_db_user }}'@'127.0.0.1' IDENTIFIED BY '{{ webguard_db_password }}';"
+        mysql -e "ALTER USER '{{ webguard_db_user }}'@'localhost' IDENTIFIED BY '{{ webguard_db_password }}';"
+        mysql -e "ALTER USER '{{ webguard_db_user }}'@'127.0.0.1' IDENTIFIED BY '{{ webguard_db_password }}';"
+        mysql -e "GRANT ALL PRIVILEGES ON \`{{ webguard_db_name }}\`.* TO '{{ webguard_db_user }}'@'localhost';"
+        mysql -e "GRANT ALL PRIVILEGES ON \`{{ webguard_db_name }}\`.* TO '{{ webguard_db_user }}'@'127.0.0.1';"
+        mysql -e "FLUSH PRIVILEGES;"
+      no_log: true
+      changed_when: true
+
+    # --------------------------------------------------------------------------
+    # 3. Deploy Application Files (Backend, Database Schema, Frontend, Scripts)
+    # --------------------------------------------------------------------------
+    - name: Create application directory structure
+      ansible.builtin.file:
+        path: "{{ webguard_app_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Create application subdirectories
+      ansible.builtin.file:
+        path: "{{ webguard_app_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - backend
+        - database
+        - frontend
+        - frontend/src
+        - scripts
+        - terraform
+        - ansible
+        - ansible/inventory
+        - ansible/group_vars
+        - nagios
+        - nagios/plugins
+        - nagios/config
+        - terraform
+        - ansible
+        - ansible/inventory
+        - ansible/group_vars
+        - terraform
+        - ansible
+        - ansible/inventory
+        - ansible/group_vars
+
+    - name: Copy backend Python files
+      ansible.builtin.copy:
+        src: "{{ project_root }}/backend/{{ item }}"
+        dest: "{{ webguard_app_dir }}/backend/{{ item }}"
+        mode: "0644"
+      loop:
+        - app.py
+        - config.py
+        - db.py
+        - monitor.py
+        - nagios_parser.py
+        - requirements.txt
+      notify: Restart webguard-backend
+
+    - name: Copy database schema
+      ansible.builtin.copy:
+        src: "{{ project_root }}/database/schema.sql"
+        dest: "{{ webguard_app_dir }}/database/schema.sql"
+        mode: "0644"
+
+    - name: Copy React frontend root files
+      ansible.builtin.copy:
+        src: "{{ project_root }}/frontend/{{ item }}"
+        dest: "{{ webguard_app_dir }}/frontend/{{ item }}"
+        mode: "0644"
+      loop:
+        - package.json
+        - package-lock.json
+        - vite.config.js
+        - index.html
+
+    - name: Copy React frontend src directory tree
+      ansible.builtin.copy:
+        src: "{{ project_root }}/frontend/src/"
+        dest: "{{ webguard_app_dir }}/frontend/src/"
+        mode: "0644"
+
+    - name: Copy non-secret IaC metadata for DevOps Stack view
+      ansible.builtin.copy:
+        src: "{{ project_root }}/{{ item }}"
+        dest: "{{ webguard_app_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - terraform/main.tf
+        - terraform/variables.tf
+        - terraform/outputs.tf
+        - terraform/terraform.tfstate
+        - ansible/inventory/hosts.ini
+        - ansible/group_vars/webguard_servers.yml
+      failed_when: false
+
+    - name: Copy non-secret IaC metadata for DevOps Stack view
+      ansible.builtin.copy:
+        src: "{{ project_root }}/{{ item }}"
+        dest: "{{ webguard_app_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - terraform/main.tf
+        - terraform/variables.tf
+        - terraform/outputs.tf
+        - terraform/terraform.tfstate
+        - ansible/inventory/hosts.ini
+        - ansible/group_vars/webguard_servers.yml
+      failed_when: false
+
+    - name: Copy non-secret IaC metadata for DevOps Stack view
+      ansible.builtin.copy:
+        src: "{{ project_root }}/{{ item }}"
+        dest: "{{ webguard_app_dir }}/{{ item }}"
+        mode: "0644"
+      loop:
+        - terraform/main.tf
+        - terraform/variables.tf
+        - terraform/outputs.tf
+        - terraform/terraform.tfstate
+        - ansible/inventory/hosts.ini
+        - ansible/group_vars/webguard_servers.yml
+      failed_when: false
+
+    - name: Copy failure simulation and recovery scripts
+      ansible.builtin.copy:
+        src: "{{ project_root }}/scripts/{{ item }}"
+        dest: "{{ webguard_app_dir }}/scripts/{{ item }}"
+        mode: "0755"
+      loop:
+        - simulate_failure.sh
+        - recover_services.sh
+        - test_plugins.sh
+
+    - name: Import database schema into MySQL
+      ansible.builtin.shell: mysql "{{ webguard_db_name }}" < "{{ webguard_app_dir }}/database/schema.sql"
+      changed_when: true
+
+    - name: Render environment file for backend and Nagios plugins
+      ansible.builtin.template:
+        src: templates/webguard.env.j2
+        dest: "{{ webguard_app_dir }}/.env"
+        mode: "0644"
+      notify: Restart webguard-backend
+
+    - name: Create Python virtual environment and install Flask requirements
+      ansible.builtin.pip:
+        requirements: "{{ webguard_app_dir }}/backend/requirements.txt"
+        virtualenv: "{{ webguard_app_dir }}/backend/venv"
+        virtualenv_command: python3 -m venv
+      notify: Restart webguard-backend
+
+    - name: Install systemd service for Flask backend
+      ansible.builtin.template:
+        src: templates/webguard-backend.service.j2
+        dest: /etc/systemd/system/webguard-backend.service
+        mode: "0644"
+      notify: Restart webguard-backend
+
+    - name: Reload systemd and start webguard-backend service
+      ansible.builtin.systemd:
+        name: webguard-backend
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Build React dashboard frontend
+      ansible.builtin.shell: |
+        npm install
+        npm run build
+      args:
+        chdir: "{{ webguard_app_dir }}/frontend"
+      changed_when: true
+
+    # --------------------------------------------------------------------------
+    # 4. Install & Configure Nagios Core 4.x and Official Plugins
+    # --------------------------------------------------------------------------
+    - name: Create nagios user and nagcmd group
+      ansible.builtin.user:
+        name: nagios
+        system: true
+        create_home: false
+
+    - name: Create nagcmd group and add nagios and www-data
+      ansible.builtin.group:
+        name: nagcmd
+        state: present
+
+    - name: Add nagios and www-data users to nagcmd group
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: nagcmd
+        append: true
+      loop:
+        - nagios
+        - www-data
+
+    - name: Check if Nagios Core binary already exists
+      ansible.builtin.stat:
+        path: /usr/local/nagios/bin/nagios
+      register: nagios_bin
+
+    - name: Download, build, and install Nagios Core {{ nagios_core_version }}
+      when: not nagios_bin.stat.exists
+      block:
+        - name: Download Nagios Core tarball
+          ansible.builtin.get_url:
+            url: "https://github.com/NagiosEnterprises/nagioscore/releases/download/nagios-{{ nagios_core_version }}/nagios-{{ nagios_core_version }}.tar.gz"
+            dest: "/tmp/nagios-{{ nagios_core_version }}.tar.gz"
+            mode: "0644"
+
+        - name: Extract Nagios Core tarball
+          ansible.builtin.unarchive:
+            src: "/tmp/nagios-{{ nagios_core_version }}.tar.gz"
+            dest: /tmp
+            remote_src: true
+
+        - name: Build and install Nagios Core
+          ansible.builtin.shell: |
+            ./configure --with-httpd-conf=/etc/apache2/sites-enabled
+            make all
+            make install
+            make install-daemoninit
+            make install-commandmode
+            make install-config
+            make install-webconf
+          args:
+            chdir: "/tmp/nagios-{{ nagios_core_version }}"
+          changed_when: true
+
+    - name: Check if standard Nagios check_http plugin exists
+      ansible.builtin.stat:
+        path: /usr/local/nagios/libexec/check_http
+      register: nagios_check_http
+
+    - name: Download, compile, and install Nagios Plugins {{ nagios_plugins_version }}
+      when: not nagios_check_http.stat.exists
+      block:
+        - name: Download Nagios Plugins tarball
+          ansible.builtin.get_url:
+            url: "https://github.com/nagios-plugins/nagios-plugins/releases/download/release-{{ nagios_plugins_version }}/nagios-plugins-{{ nagios_plugins_version }}.tar.gz"
+            dest: "/tmp/nagios-plugins-{{ nagios_plugins_version }}.tar.gz"
+            mode: "0644"
+
+        - name: Extract Nagios Plugins tarball
+          ansible.builtin.unarchive:
+            src: "/tmp/nagios-plugins-{{ nagios_plugins_version }}.tar.gz"
+            dest: /tmp
+            remote_src: true
+
+        - name: Compile and install Nagios Plugins
+          ansible.builtin.shell: |
+            ./configure --with-nagios-user=nagios --with-nagios-group=nagios
+            make
+            make install
+          args:
+            chdir: "/tmp/nagios-plugins-{{ nagios_plugins_version }}"
+          changed_when: true
+
+    - name: Create Nagios web authentication htpasswd file
+      ansible.builtin.command: >
+        htpasswd -bc /usr/local/nagios/etc/htpasswd.users
+        {{ webguard_nagios_admin_user }} {{ webguard_nagios_admin_password }}
+      no_log: true
+      changed_when: true
+
+    # --------------------------------------------------------------------------
+    # 5. Deploy Three Custom Python Plugins & Nagios Service Configurations
+    # --------------------------------------------------------------------------
+    - name: Deploy WEBGUARD custom Python Nagios plugins
+      ansible.builtin.copy:
+        src: "{{ project_root }}/nagios/plugins/{{ item }}"
+        dest: "/usr/local/nagios/libexec/{{ item }}"
+        owner: nagios
+        group: nagios
+        mode: "0755"
+      loop:
+        - check_flask.py
+        - check_mysql.py
+        - check_resources.py
+      notify: Restart nagios
+
+    - name: Deploy WEBGUARD Nagios object configuration files
+      ansible.builtin.copy:
+        src: "{{ project_root }}/nagios/config/{{ item }}"
+        dest: "/usr/local/nagios/etc/objects/{{ item }}"
+        owner: nagios
+        group: nagios
+        mode: "0644"
+      loop:
+        - webguard-commands.cfg
+        - webguard-host.cfg
+      notify: Restart nagios
+
+    - name: Ensure Nagios Apache HTTP check uses configured webguard_web_port
+      ansible.builtin.lineinfile:
+        path: /usr/local/nagios/etc/objects/webguard-host.cfg
+        regexp: "^\\s*check_command\\s+check_http!"
+        line: "    check_command           check_http!-H 127.0.0.1 -p {{ webguard_web_port }} -u / -w 2 -c 5"
+      notify: Restart nagios
+
+    - name: Register WEBGUARD object configs in nagios.cfg
+      ansible.builtin.lineinfile:
+        path: /usr/local/nagios/etc/nagios.cfg
+        line: "cfg_file=/usr/local/nagios/etc/objects/{{ item }}"
+        state: present
+      loop:
+        - webguard-commands.cfg
+        - webguard-host.cfg
+      notify: Restart nagios
+
+    - name: Enable external commands in nagios.cfg
+      ansible.builtin.lineinfile:
+        path: /usr/local/nagios/etc/nagios.cfg
+        regexp: "^#?check_external_commands="
+        line: "check_external_commands=1"
+      notify: Restart nagios
+
+    - name: Validate Nagios Core configuration
+      ansible.builtin.command: /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
+      changed_when: false
+
+    # --------------------------------------------------------------------------
+    # 6. Configure Apache2 VirtualHost for Dashboard, Flask Proxy, and Nagios
+    # --------------------------------------------------------------------------
+    - name: Enable required Apache modules
+      ansible.builtin.command: "a2enmod {{ item }}"
+      loop:
+        - rewrite
+        - cgi
+        - proxy
+        - proxy_http
+      changed_when: false
+      notify: Restart apache2
+
+    - name: Disable default Apache site
+      ansible.builtin.command: a2dissite 000-default
+      failed_when: false
+      changed_when: false
+      notify: Restart apache2
+
+    - name: Ensure Apache2 listens on dedicated IPv4 WEBGUARD port {{ webguard_web_port }}
+      ansible.builtin.lineinfile:
+        path: /etc/apache2/ports.conf
+        regexp: "^Listen\\s+(0\\.0\\.0\\.0:)?{{ webguard_web_port }}$"
+        line: "Listen 0.0.0.0:{{ webguard_web_port }}"
+        state: present
+      notify: Restart apache2
+
+    - name: Deploy WEBGUARD Apache site configuration
+      ansible.builtin.template:
+        src: templates/apache-webguard.conf.j2
+        dest: /etc/apache2/sites-available/000-webguard.conf
+        mode: "0644"
+      notify: Restart apache2
+
+    - name: Enable WEBGUARD Apache site
+      ansible.builtin.command: a2ensite 000-webguard
+      register: a2ensite_webguard
+      changed_when: "'Enabling site' in a2ensite_webguard.stdout"
+      notify: Restart apache2
+
+    - name: Make simulation and recovery scripts executable
+      ansible.builtin.file:
+        path: "{{ webguard_app_dir }}/scripts/{{ item }}"
+        mode: "0755"
+      loop:
+        - simulate_failure.sh
+        - recover_services.sh
+        - test_plugins.sh
+
+    - name: Ensure nagios and apache2 services are started and enabled
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - nagios
+        - apache2
+
+  handlers:
+    - name: Restart webguard-backend
+      ansible.builtin.systemd:
+        name: webguard-backend
+        state: restarted
+
+    - name: Restart nagios
+      ansible.builtin.systemd:
+        name: nagios
+        state: restarted
+
+    - name: Restart apache2
+      ansible.builtin.systemd:
+        name: apache2
+        state: restarted

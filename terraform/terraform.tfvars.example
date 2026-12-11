@@ -1,0 +1,13 @@
+# Copy this file to terraform.tfvars and adjust for your Ubuntu server.
+
+# Option A: Running directly inside Ubuntu / WSL2 Ubuntu
+ubuntu_host_ip       = "127.0.0.1"
+use_local_connection = true
+ssh_user             = "ubuntu"
+ssh_private_key_path = ""
+
+# Option B: Remote Ubuntu VM (VirtualBox, VMware, Multipass, etc.)
+# ubuntu_host_ip       = "192.168.56.10"
+# use_local_connection = false
+# ssh_user             = "ubuntu"
+# ssh_private_key_path = "~/.ssh/ubuntu_vm_key"

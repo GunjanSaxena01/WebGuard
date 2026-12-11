@@ -1,0 +1,15 @@
+[Unit]
+Description=WEBGUARD Flask Monitoring Backend
+After=network.target mysql.service
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory={{ webguard_app_dir }}/backend
+EnvironmentFile={{ webguard_app_dir }}/.env
+ExecStart={{ webguard_app_dir }}/backend/venv/bin/python {{ webguard_app_dir }}/backend/app.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
